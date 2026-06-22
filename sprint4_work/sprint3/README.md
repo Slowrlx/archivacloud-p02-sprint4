@@ -191,3 +191,4 @@ Ver `docs/reporte_seguridad.md` para el detalle completo.
 | SEC-08 | Encriptación en reposo | ✅ |
 | SEC-09 | Escaneo de dependencias | ✅ |
 | SEC-10 | TLS en producción | ✅ |
+<!-- v1: configuración inicial -->
