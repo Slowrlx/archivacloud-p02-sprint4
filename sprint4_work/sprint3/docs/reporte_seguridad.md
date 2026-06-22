@@ -159,3 +159,4 @@ Resultado: **0 vulnerabilidades High/Critical**. Se adjunta en `docs/npm-audit-s
 
 *Reporte generado durante el Sprint 3. Cada control fue verificado manualmente y mediante
 revisión de código por ambos integrantes de la pareja P-02.*
+<!-- v5: controles de seguridad documentados SEC-01 a SEC-08 -->
