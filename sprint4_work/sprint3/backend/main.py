@@ -474,3 +474,4 @@ def bucket_info():
         "encryptionAtRest": encryption_status,
         "publicAccessBlocked": public_blocked,
     }
+# v1: configuración inicial del proyecto
