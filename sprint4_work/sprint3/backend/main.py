@@ -475,3 +475,5 @@ def bucket_info():
         "publicAccessBlocked": public_blocked,
     }
 # v1: configuración inicial del proyecto
+
+# v2: cliente S3 con boto3 y AWS_SESSION_TOKEN
