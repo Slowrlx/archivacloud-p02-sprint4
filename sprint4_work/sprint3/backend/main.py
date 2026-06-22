@@ -464,6 +464,7 @@ def bucket_info():
     except ClientError as exc:
         logger.error("Error obteniendo info del bucket: %s", exc)
         raise HTTPException(status_code=500, detail="Error al obtener información del bucket.")
+    
 
     return {
         "bucket": BUCKET_NAME,
@@ -474,6 +475,3 @@ def bucket_info():
         "encryptionAtRest": encryption_status,
         "publicAccessBlocked": public_blocked,
     }
-# v1: configuración inicial del proyecto
-
-# v2: cliente S3 con boto3 y AWS_SESSION_TOKEN
