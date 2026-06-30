@@ -20,6 +20,7 @@ import os
 import re
 import time
 from collections import defaultdict
+from datetime import datetime, timezone
 
 import boto3
 from botocore.exceptions import ClientError
@@ -43,6 +44,7 @@ COMPRESS_THRESHOLD_BYTES: int = 1 * 1024 * 1024  # 1 MB
 BUCKET_NAME: str = os.getenv("S3_BUCKET_NAME", "archivacloud-p02")
 AWS_REGION: str = os.getenv("AWS_REGION", "us-east-1")
 FRONTEND_ORIGIN: str = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
+DYNAMODB_TABLE_NAME: str = os.getenv("DYNAMODB_TABLE_NAME", "archivacloud_files")
 
 # SEC-07: logger interno
 logger = logging.getLogger("archivacloud")
@@ -81,6 +83,38 @@ s3_client = boto3.client(
     aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
     aws_session_token=os.getenv("AWS_SESSION_TOKEN"),
 )
+
+# ──────────────────────────────────────────────────────────────
+# Cliente DynamoDB — metadatos de archivos (mismas credenciales .env)
+# ──────────────────────────────────────────────────────────────
+dynamodb_resource = boto3.resource(
+    "dynamodb",
+    region_name=AWS_REGION,
+    aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
+    aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
+    aws_session_token=os.getenv("AWS_SESSION_TOKEN"),
+)
+files_table = dynamodb_resource.Table(DYNAMODB_TABLE_NAME)
+
+
+def _put_file_metadata(item: dict) -> None:
+    """Guarda/actualiza el registro de metadatos de un archivo en DynamoDB."""
+    try:
+        files_table.put_item(Item=item)
+    except ClientError as exc:
+        logger.error("Error guardando metadata en DynamoDB: %s", exc)
+        raise HTTPException(
+            status_code=500, detail="Error al guardar metadatos del archivo."
+        )
+
+
+def _delete_file_metadata(key: str) -> None:
+    """Elimina el registro de metadatos de un archivo en DynamoDB."""
+    try:
+        files_table.delete_item(Key={"key": key})
+    except ClientError as exc:
+        # No queremos romper el flujo de borrado en S3 por esto, solo lo logueamos.
+        logger.warning("Error eliminando metadata en DynamoDB para %s: %s", key, exc)
 
 # ──────────────────────────────────────────────────────────────
 # App FastAPI
@@ -286,30 +320,65 @@ def get_presigned_url(request_body: PresignedUrlRequest, request: Request):
     }
 
 
+# ── POST /api/upload/confirm ──────────────────────────────────
+# El flujo de presigned URL sube el archivo directo Browser → S3,
+# por lo que el backend nunca ve esos bytes. Este endpoint registra
+# (o actualiza) el metadato en DynamoDB una vez que el PUT a S3 terminó.
+
+class ConfirmUploadRequest(BaseModel):
+    key: str
+    fileName: str
+    fileSize: int
+    fileType: str
+
+
+@app.post("/api/upload/confirm", tags=["Archivos"])
+def confirm_upload(body: ConfirmUploadRequest):
+    key = re.sub(r"\.\./", "", body.key)
+    if not key.startswith("uploads/"):
+        raise HTTPException(status_code=400, detail="Key inválida.")
+
+    try:
+        head = s3_client.head_object(Bucket=BUCKET_NAME, Key=key)
+    except ClientError:
+        raise HTTPException(
+            status_code=404,
+            detail="El archivo no existe en S3 todavía. Verifica que el PUT haya terminado.",
+        )
+
+    _put_file_metadata({
+        "key": key,
+        "name": body.fileName,
+        "size": head.get("ContentLength", body.fileSize),
+        "originalSize": body.fileSize,
+        "contentType": body.fileType,
+        "compressed": False,
+        "sha256": "",
+        "lastModified": datetime.now(timezone.utc).isoformat(),
+        "url": f"https://{BUCKET_NAME}.s3.{AWS_REGION}.amazonaws.com/{key}",
+    })
+
+    return {"message": "Metadatos registrados en DynamoDB.", "key": key}
+
+
 # ── GET /api/files ────────────────────────────────────────────
 
 @app.get("/api/files", tags=["Archivos"])
 def list_files():
+    """Lista los archivos a partir de los metadatos guardados en DynamoDB."""
     try:
-        paginator = s3_client.get_paginator("list_objects_v2")
-        pages = paginator.paginate(Bucket=BUCKET_NAME, Prefix="uploads/")
-
         files = []
-        for page in pages:
-            for obj in page.get("Contents", []):
-                key = obj["Key"]
-                name = key.split("/", 1)[-1]
-                if not name:
-                    continue
-                files.append({
-                    "key": key,
-                    "name": name,
-                    "size": obj["Size"],
-                    "lastModified": obj["LastModified"].isoformat(),
-                    "url": f"https://{BUCKET_NAME}.s3.{AWS_REGION}.amazonaws.com/{key}",
-                })
+        response = files_table.scan()
+        files.extend(response.get("Items", []))
+
+        # DynamoDB scan pagina con LastEvaluatedKey si hay muchos items
+        while "LastEvaluatedKey" in response:
+            response = files_table.scan(ExclusiveStartKey=response["LastEvaluatedKey"])
+            files.extend(response.get("Items", []))
+
+        files.sort(key=lambda f: f.get("lastModified", ""), reverse=True)
     except ClientError as exc:
-        logger.error("Error listando objetos: %s", exc)
+        logger.error("Error listando metadatos en DynamoDB: %s", exc)
         raise HTTPException(status_code=500, detail="Error al listar archivos.")
 
     return {"files": files, "total": len(files)}
@@ -332,6 +401,8 @@ def delete_file(key: str, request: Request):
     except ClientError as exc:
         logger.error("Error eliminando objeto %s: %s", key, exc)
         raise HTTPException(status_code=500, detail="Error al eliminar el archivo.")
+
+    _delete_file_metadata(key)
 
     return {"message": "Archivo eliminado correctamente.", "key": key}
 
@@ -382,6 +453,20 @@ async def compress_and_upload(file: UploadFile = File(...), request: Request = N
     except ClientError as exc:
         logger.error("Error subiendo objeto: %s", exc)
         raise HTTPException(status_code=500, detail="Error al subir el archivo al almacenamiento.")
+
+    last_modified = datetime.now(timezone.utc).isoformat()
+
+    _put_file_metadata({
+        "key": key,
+        "name": filename,
+        "size": len(processed_data),
+        "originalSize": len(original_data),
+        "contentType": content_type,
+        "compressed": was_compressed,
+        "sha256": file_hash,
+        "lastModified": last_modified,
+        "url": f"https://{BUCKET_NAME}.s3.{AWS_REGION}.amazonaws.com/{key}",
+    })
 
     logger.info(
         "Archivo subido: %s | original=%d B | final=%d B | comprimido=%s | sha256=%s",
@@ -464,7 +549,6 @@ def bucket_info():
     except ClientError as exc:
         logger.error("Error obteniendo info del bucket: %s", exc)
         raise HTTPException(status_code=500, detail="Error al obtener información del bucket.")
-    
 
     return {
         "bucket": BUCKET_NAME,
@@ -475,3 +559,4 @@ def bucket_info():
         "encryptionAtRest": encryption_status,
         "publicAccessBlocked": public_blocked,
     }
+
